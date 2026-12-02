@@ -27,6 +27,7 @@ import stat
 import threading
 import time
 
+from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
 from tools.file_state import _evict_oldest
 from terminal_backends.workspace_paths import _authoritative_workspace_root, _resolve_path_for_task
 
@@ -348,19 +349,22 @@ def _file_version(resolved: str) -> tuple | None:
     try:
         if not stat.S_ISREG(os.stat(resolved).st_mode):
             return None
-        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        with os.fdopen(fd, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                return None
-            digest = hashlib.file_digest(stream, "sha256").digest()
-            after = os.stat(resolved)
+        # Closing our descriptor would cancel every POSIX lock this process's live SQLite
+        # connection holds on the file (#162877): no snapshot of a database open here.
+        with offline_file_access(resolved, what="hash"):
+            fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    return None
+                digest = hashlib.file_digest(stream, "sha256").digest()
+                after = os.stat(resolved)
         fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         version = tuple(getattr(before, name) for name in fields)
         if version == tuple(getattr(after, name) for name in fields):
             return (*version, digest)
         return None
-    except OSError:
+    except (OSError, LiveConnectionError):
         return None
 
 
