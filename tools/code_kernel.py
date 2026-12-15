@@ -764,6 +764,37 @@ def _stderr_reader(kernel: SessionKernel) -> None:
         kernel.stderr.append(chunk, MAX_STDERR_BYTES)
 
 
+def _bind_private_unix_socket(kernel: SessionKernel, sock_dir: str) -> socket.socket:
+    """Bind a fresh AF_UNIX socket in ``sock_dir`` that only this user can connect to.
+
+    Raises OSError, leaving no socket file behind, when the filesystem cannot keep it private."""
+    kernel.sock_path = os.path.join(sock_dir, f"hermes_rpc_{uuid.uuid4().hex}.sock")
+    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    # Restrictive umask so the socket is never world-connectable, even for the instant before chmod.
+    old_umask = os.umask(0o177)
+    try:
+        server_sock.bind(kernel.sock_path)
+        try:
+            os.chmod(kernel.sock_path, 0o600)
+        except OSError:
+            pass  # the mode check below decides: a refused chmod is fine while the mode is private
+        node = os.lstat(kernel.sock_path)
+        owned = node.st_uid == os.getuid()  # windows-footgun: ok — POSIX listener
+        if not stat.S_ISSOCK(node.st_mode) or not owned or node.st_mode & 0o077:
+            raise PermissionError(f"socket mode {stat.S_IMODE(node.st_mode):o} is not private")
+    except OSError:
+        server_sock.close()
+        try:
+            os.unlink(kernel.sock_path)
+        except OSError:
+            pass
+        kernel.sock_path = None
+        raise
+    finally:
+        os.umask(old_umask)
+    return server_sock
+
+
 def _bind_rpc_socket(kernel: SessionKernel) -> str:
     """Bind the tool-RPC listener: loopback TCP on Windows, 0600 UDS elsewhere."""
     if _IS_WINDOWS:
@@ -775,10 +806,18 @@ def _bind_rpc_socket(kernel: SessionKernel) -> str:
     else:
         from hermes_constants import socket_safe_tmpdir
         sock_tmpdir = socket_safe_tmpdir()
-        rpc_endpoint = kernel.sock_path = os.path.join(sock_tmpdir, f"hermes_rpc_{uuid.uuid4().hex}.sock")
-        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server_sock.bind(kernel.sock_path)
-        os.chmod(kernel.sock_path, 0o600)
+        try:
+            server_sock = _bind_private_unix_socket(kernel, sock_tmpdir)
+        except OSError as exc:
+            # Some bind mounts (Docker Desktop's /opt/data) refuse chmod on a socket or ignore its
+            # mode; the OS default root still gives a private socket, so retry there once.
+            fallback = "/tmp"  # no-tmp: ok — AF_UNIX listener fallback, as in socket_safe_tmpdir
+            if os.path.realpath(sock_tmpdir) == os.path.realpath(fallback) or not os.path.isdir(fallback):
+                raise
+            logger.warning("execute_code RPC socket in %s is not private (%s); using %s",
+                           sock_tmpdir, exc, fallback)
+            server_sock = _bind_private_unix_socket(kernel, fallback)
+        rpc_endpoint = kernel.sock_path
     server_sock.listen(1)
     kernel.server_sock = server_sock
     return rpc_endpoint
