@@ -8,6 +8,7 @@ projection, approvals and transcript handling live in sibling modules.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import queue
@@ -22,6 +23,7 @@ from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAM
 from terminal_backends.local import served_model_cli_env
 
 MIN_CODEX_VERSION = (0, 125, 0)
+_READ_BUFFER_BYTES = 1 << 20
 
 
 @dataclass
@@ -145,6 +147,10 @@ class CodexAppServerClient:
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, env=spawn_env, creationflags=windows_hide_flags(),
         )
+        if self._proc.stdout is not None:
+            # A raw pipe's readline() costs one read(2) per byte. Only stdout is buffered: close()
+            # closes stdin, and a buffered writer would make it wait for a blocked write.
+            self._proc.stdout = io.BufferedReader(self._proc.stdout, _READ_BUFFER_BYTES)  # ty: ignore[invalid-argument-type]
         self._next_id = 1
         self._pending: dict[int, queue.Queue] = {}  # request id -> single-slot reply queue
         self._pending_lock = threading.Lock()
