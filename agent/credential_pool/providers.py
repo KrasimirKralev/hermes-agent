@@ -201,7 +201,12 @@ def credential_pool_entry_serves_endpoint(entry: Any, base_url: Any) -> bool:
     entry_url = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None)
     if not isinstance(entry_url, str) or not entry_url:
         return True
+    from hermes_cli.models import normalize_opencode_base_url, opencode_provider_family
     from hermes_cli.route_identity import normalize_route_base_url
+    provider = getattr(entry, "provider", None)
+    if isinstance(provider, str) and opencode_provider_family(provider):
+        # One relay, two spellings: an Anthropic-routed model runs without the /v1 its pool row stores (#177271).
+        entry_url, base_url = (normalize_opencode_base_url(provider, "anthropic_messages", u) for u in (entry_url, base_url))
     return normalize_route_base_url(entry_url) == normalize_route_base_url(base_url)
 
 
