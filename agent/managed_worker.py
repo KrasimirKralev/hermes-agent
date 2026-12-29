@@ -450,11 +450,17 @@ def outbox_dir(home, execution_id):
 def discover_profile_mcp(policy):
     """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
     configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
-    agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
+    agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns []).
+
+    A server still connecting when the pass runs out of time costs the turn that server's tools, not
+    the turn: the servers that answered are registered by then, and discovery has logged the slow one."""
     from tools.mcp.auth import suppress_interactive_oauth
     from tools.mcp.manager import discover_mcp_tools
     with suppress_interactive_oauth():
-        discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+        try:
+            discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+        except TimeoutError as exc:
+            logger.warning('MCP discovery ran out of time; starting the turn without the servers still connecting: %s', exc)
 
 
 def retire_agent(agent):
