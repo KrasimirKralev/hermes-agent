@@ -129,8 +129,9 @@ def posix_exec_command(script: str, *, runner: str = "sh -c", frame: str = "both
         "begin": f"printf '\\n%s\\n' {EXEC_OUT_BEGIN}\n{script}",
         "none": script,
     }[frame]
-    # ``!`` becomes octal too: tcsh/csh run history substitution even inside single quotes.
-    encoded = body.replace("\\", "\\\\").replace("\n", "\\n").replace("!", "\\0041")
+    # ``!`` becomes octal too: tcsh/csh run history substitution even inside single quotes. So does
+    # ``{``: bash 3.2 (macOS /bin/sh) expands ``'{a,b}'`` inside ``"$(…)"`` despite the quotes.
+    encoded = body.replace("\\", "\\\\").replace("\n", "\\n").replace("!", "\\0041").replace("{", "\\0173")
     return f"{runner} " + login_shell_quote('eval "$(printf %b ' + shlex.quote(encoded) + ')"')
 
 

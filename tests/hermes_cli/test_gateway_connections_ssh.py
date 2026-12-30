@@ -351,6 +351,7 @@ def _kill(pid: int) -> None:
     "printf 'no trailing newline'",
     "echo out; echo err >&2; exit 3",
     "x=1; [ ! -z \"$x\" ] && echo 'hi!' \"${x}!1\"",
+    "x=1; { printf '%s ' '{\"a\":1,\"b\":2}' \"{'a':1,'b':${x}}\"; }; exit 3",
 ])
 def test_exec_command_returns_only_the_payload_stdout_after_login_shell_noise(shell, script):
     """A login shell that prints while starting (an ``echo`` in config.fish/.zshenv/.tcshrc) must
@@ -360,6 +361,7 @@ def test_exec_command_returns_only_the_payload_stdout_after_login_shell_noise(sh
     noisy = subprocess.run([shell, "-c", f"printf 'Welcome to the build box'; {posix_exec_command(script)}"],
                            capture_output=True, text=True, timeout=30, check=False)
     assert "\n" not in posix_exec_command(script)  # tcsh/csh refuse a newline inside quotes
+    assert "{" not in posix_exec_command(script)  # bash 3.2 (macOS sh) expands a quoted {a,b} inside "$(…)"
     assert unframe_exec_output(noisy.stdout) == direct.stdout
     assert noisy.returncode == direct.returncode
     assert unframe_exec_output("Linux\n") == "Linux\n"  # unframed (Windows) output passes through
