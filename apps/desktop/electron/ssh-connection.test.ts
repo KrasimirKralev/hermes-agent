@@ -1555,7 +1555,9 @@ test.runIf(process.platform !== 'win32')('exec returns only the payload stdout, 
     'if [ ! -e /nonexistent ]; then exit 0; fi; cat /nonexistent',
     "printf 'no trailing newline'",
     'echo out; echo err >&2; exit 3',
-    `x=1; [ ! -z "$x" ] && echo 'hi!' "\${x}!1"`
+    `x=1; [ ! -z "$x" ] && echo 'hi!' "\${x}!1"`,
+    `echo '{a,b}' "{c,d}"`,
+    `out="$( [ -n "\${NOPE-}" ] || ("$HOME"'/nope' --help; echo 'a') 2>/dev/null )"; echo "$out"`
   ]
 
   for (const script of scripts) {
@@ -1566,6 +1568,8 @@ test.runIf(process.platform !== 'win32')('exec returns only the payload stdout, 
 
     // tcsh/csh refuse a newline inside quotes, so the login shell gets one line.
     assert.doesNotMatch(posixExecCommand(script), /\n/)
+    // Both brace scripts above break in bash 3.2 (macOS sh) when `{` is sent as is.
+    assert.doesNotMatch(posixExecCommand(script), /\{/)
     assert.equal(unframeExecOutput(noisy.stdout), direct.stdout, script)
     assert.equal(noisy.code, direct.code, script)
 

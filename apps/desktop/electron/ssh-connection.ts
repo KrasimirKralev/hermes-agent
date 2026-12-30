@@ -345,8 +345,13 @@ function posixExecCommand(script: string, { framed = true }: { framed?: boolean 
     ? `printf '\\n%s\\n' ${EXEC_OUT_BEGIN}\n(\n${script}\n)\n__hrc=$?\nprintf '\\n%s\\n' ${EXEC_OUT_END}\nexit $__hrc`
     : `printf '\\n%s\\n' ${EXEC_OUT_BEGIN}\n${script}`
 
-  // `!` goes as octal too: tcsh/csh run history substitution even inside single quotes.
-  const encoded = body.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/!/g, '\\0041')
+  // `!` goes as octal too: tcsh/csh run history substitution even inside single quotes. So does `{`:
+  // inside "$(…)" bash 3.2 (macOS /bin/sh) can expand a quoted '{a,b}', or stop at a quoted `${` with "bad substitution".
+  const encoded = body
+    .replace(/\\/g, '\\\\')
+    .replace(/\n/g, '\\n')
+    .replace(/!/g, '\\0041')
+    .replace(/\{/g, '\\0173')
   const posixQuoted = `'${encoded.replace(/'/g, `'\\''`)}'`
 
   return `sh -c ${loginShellQuote(`eval "$(printf %b ${posixQuoted})"`)}`
