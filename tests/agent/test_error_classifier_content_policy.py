@@ -22,6 +22,7 @@ _CYBER = "This content was flagged for possible cybersecurity risk. If this seem
 _TOU = "Request rejected in accordance with our terms of use and policies."
 _SAFETY = ("Your request was rejected by the safety system. If you believe this is an error, contact us at "
            "help.openai.com and include the request ID req_123.")
+_CODEX = "This request was blocked by our safety systems. Reason: Potentially unintended activity."
 _FLAGGED = "Your input was flagged"
 _USAGE = ("Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again "
           "with a different prompt.")
@@ -53,6 +54,7 @@ _NEWAPI = "Internal server error. Please try again later. (request id: 202612011
     (400, "Green net check failed for text (input).", {"code": "DataInspectionFailed", "message": "Green net check"}),
     (400, _SAFETY, _err(_SAFETY, type="image_generation_user_error", code="moderation_blocked")),
     (400, _SAFETY, _err(_SAFETY, type="AI_APICallError")),  # Vercel AI Gateway drops the code
+    (None, _CODEX, None),  # openai-codex stream error without a status (#179911)
     (403, _TOU, _err(_TOU, code=403, status="PERMISSION_DENIED")),  # Gemini: was auth
     (403, f"Upstream request failed: [403] {_TOU}", _err(f"Upstream request failed: [403] {_TOU}", type="server_error")),
     (400, _ZAI, _err(_ZAI, code="1301")),
