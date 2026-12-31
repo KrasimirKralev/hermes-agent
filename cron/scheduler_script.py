@@ -21,6 +21,7 @@ import threading
 import time
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
+from cron.script_output import ScriptOutput
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
+
+# Kept of each stream a script prints; past it the middle is dropped. Far above any real report.
+_MAX_SCRIPT_OUTPUT_BYTES = 16 << 20
 
 
 def _positive_int(raw) -> Optional[int]:
@@ -254,7 +258,7 @@ def _terminate_cron_script_process(proc: subprocess.Popen) -> None:
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
     """POSIX: TERM the script's process group, then KILL if ANY member survived (a survivor holds
-    the pipe write ends open and the caller's communicate() would block on EOF forever)."""
+    the pipe write ends open and the caller would block on EOF forever)."""
     try:
         process_group = os.getpgid(proc.pid)
         os.killpg(process_group, signal.SIGTERM)  # windows-footgun: ok — POSIX-only branch
@@ -297,20 +301,17 @@ def _terminate_cron_script_tree(proc: subprocess.Popen) -> None:
     fallback("Cron script tree-kill reported no signal for pid %s", pid)
 
 
-def _drain_script_pipes(proc: subprocess.Popen) -> None:
+def _drain_script_pipes(proc: subprocess.Popen, output: ScriptOutput) -> None:
     """Reap a terminated script without blocking forever: a surviving descendant can hold the pipe
-    write ends open, so bound the drain and abandon the pipes (output is not needed)."""
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.communicate(timeout=5.0)
-        return
-    with contextlib.suppress(OSError):
-        proc.kill()
-    for stream in (proc.stdout, proc.stderr):
-        with contextlib.suppress(OSError):
-            if stream is not None:
-                stream.close()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=5.0)
+    write ends open, so the pipes are abandoned (output is not needed)."""
+    output.abandon()
+    for last_try in (False, True):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+            return
+        if not last_try:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
 
 def _windows_cron_bootstrap_argv(
@@ -482,26 +483,20 @@ def _run_job_script(
         if argv is None:
             return False, err or "invalid script command"
         from terminal_backends.local import build_subprocess_env
-        # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
-        # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
-        # ``errors=`` must not stay 'strict': one stray non-UTF-8 byte in the script's stdout
-        # or stderr raises UnicodeDecodeError in communicate() and fails the whole run,
-        # discarding the output (#105582; the Windows branch decodes lossily per #45099).
+        # ``encoding`` None is the platform default (locale) — gating UTF-8 to win32 was deliberate
+        # (#66566: unconditional UTF-8 leaked into POSIX). Decoding is lossy: one stray non-UTF-8
+        # byte in the output must not fail the whole run (#105582).
         popen_kwargs: dict[str, Any] = {
             # detached-spawn: ok — awaited; cancel and timeout tree-kill the group
             "start_new_session": True,
-            "errors": "replace",
         }
+        encoding = None
         if sys.platform == "win32":
             popen_kwargs = {
                 "creationflags": windows_hide_flags()
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                # Lossy UTF-8 decode — locale-mismatched bytes from the STT command must not raise in the
-                # reader threads on non-UTF-8 Windows (#45099).
-                # Lossy UTF-8 decode — locale-mismatched bytes from the TTS command must not raise in the
-                # reader threads on non-UTF-8 Windows (#45099).
-                "encoding": "utf-8",
-                "errors": "replace"}
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+            # Lossy UTF-8 decode — locale-mismatched output must not raise on non-UTF-8 Windows (#45099).
+            encoding = "utf-8"
         # The process env is the LAUNCH profile's. For a job owned by a routed profile, drop that
         # profile's .env residue from the base first (no-op for the launch profile's own jobs), then
         # overlay the routed profile's own scope (which never enters os.environ under multiplex
@@ -518,21 +513,22 @@ def _run_job_script(
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
         # gateway sessions (#69396).
         proc = subprocess.Popen(
-            [*agent_job_prefix(program=argv[0]), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            [*agent_job_prefix(program=argv[0]), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
+        printed = ScriptOutput(proc, _MAX_SCRIPT_OUTPUT_BYTES)
         deadline = time.monotonic() + script_timeout
         while True:
             # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
             # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
             if cancel_event is not None and cancel_event.is_set():
                 _terminate_cron_script_tree(proc)
-                _drain_script_pipes(proc)
+                _drain_script_pipes(proc, printed)
                 from cron.cancellation import cancel_reason
                 return False, f"Script cancelled: {cancel_reason(cancel_event)}"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _terminate_cron_script_tree(proc)
-                _drain_script_pipes(proc)
+                _drain_script_pipes(proc, printed)
                 # Phase 4a (#85125): a script timeout must leave ZERO living descendants. killpg only
                 # reaches the script's own process group — a grandchild that called setsid (backgrounded
                 # shell jobs, watchdogs) escapes it and keeps running after the job reports failure (#71148
@@ -540,20 +536,14 @@ def _run_job_script(
                 # signalling, so own-session grandchildren are reached too — the unified deadline layer's
                 # tree-kill (#85147, d6a5cb9725).
                 return False, f"Script timed out after {script_timeout}s: {path}"
-            try:
-                stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
+            if printed.wait(min(0.1, remaining)):
                 break
-            except subprocess.TimeoutExpired:
-                continue
-
-        stdout = (stdout_raw or "").strip()
-        stderr = (stderr_raw or "").strip()
 
         # Redact secrets before ANY return path.
         try:
             from agent.redact import redact_sensitive_text
-            stdout = redact_sensitive_text(stdout)
-            stderr = redact_sensitive_text(stderr)
+            stdout = printed.stdout.text(encoding, redact_sensitive_text)
+            stderr = printed.stderr.text(encoding, redact_sensitive_text)
         except Exception as e:
             logger.warning("Failed to redact sensitive text from output: %s", e)
             stdout = stderr = "[REDACTED - redaction failed]"

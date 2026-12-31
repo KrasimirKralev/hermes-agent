@@ -8,6 +8,7 @@ Tests cover:
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -180,17 +181,21 @@ class TestRunJobScript:
 
         captured = {}
 
+        def _pipe(printed):
+            read_end, write_end = os.pipe()
+            os.write(write_end, printed)
+            os.close(write_end)
+            return os.fdopen(read_end, "rb")
+
         class FakeProc:
             def __init__(self, argv, **kwargs):
                 captured["argv"] = argv
                 captured["kwargs"] = kwargs
                 self.returncode = 0
+                self.stdout, self.stderr = _pipe(b"ok\r\n"), _pipe(b"")
 
             def poll(self):
                 return self.returncode
-
-            def communicate(self, timeout=None):
-                return ("ok\n", "")
 
             def wait(self, timeout=None):
                 return self.returncode
@@ -677,7 +682,7 @@ class TestScriptTimeoutTreeKill:
 
         def _record_and_kill(proc):
             # Record the routing, then really kill so _drain_script_pipes
-            # reaps instantly instead of waiting out its 5s communicate().
+            # reaps instantly instead of waiting out its 5s.
             tree_calls.append(proc.pid)
             proc.kill()
 
